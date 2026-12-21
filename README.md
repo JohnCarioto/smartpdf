@@ -180,4 +180,4 @@ MIT License. See [LICENSE](LICENSE).
 
 ## CI workflow
 
-The cross-OS build workflow (Linux, Windows, macOS: build the Rust extension with maturin, run pytest, build the Nuitka one-file binary, smoke-test it) lives at `ci/build.yml`. To enable GitHub Actions, copy it to `.github/workflows/build.yml` (pushing that path needs a GitHub token with the `workflow` scope).
+The cross-OS GitHub Actions workflow (Linux, Windows, macOS: build the Rust extension with maturin, run pytest, build the Nuitka one-file binary, and smoke-test it) lives at `.github/workflows/build.yml`.
