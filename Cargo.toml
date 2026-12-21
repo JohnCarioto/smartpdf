@@ -1,0 +1,20 @@
+[package]
+name = "smartpdf"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+resolver = "3"
+authors = ["John Carioto"]
+license = "MIT"
+description = "Native Rust image-to-PDF engine for smartpdf"
+
+[lib]
+name = "smartpdf"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = { version = "0.22.6", features = ["extension-module"] }
+rayon = "1.10"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+lopdf = "0.34"
+flate2 = "1.0"

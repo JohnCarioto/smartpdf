@@ -1,0 +1,39 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "smartpdf"
+version = "0.1.0"
+description = "Hybrid Python and Rust CLI that converts images and rich documents into a single PDF"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "John Carioto" }]
+dependencies = [
+    "Pillow",
+    "markdown",
+    "python-docx",
+    "weasyprint",
+    "pypdf",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "maturin",
+    "nuitka",
+]
+
+[project.scripts]
+smartpdf = "smartpdf.cli:main"
+
+[tool.maturin]
+python-source = "."
+module-name = "smartpdf._native"
+bindings = "pyo3"
+
+[tool.pytest.ini_options]
+addopts = "--basetemp=.pytest-tmp"
+testpaths = ["tests"]
+pythonpath = ["."]

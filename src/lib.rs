@@ -1,0 +1,1081 @@
+//! Native Rust image-to-PDF engine for `smartpdf`.
+//!
+//! Exposes `smartpdf._native.images_to_pdf` via PyO3. Images are processed in
+//! bounded parallel chunks using `rayon`, lossless-passthrough JPEGs are
+//! embedded verbatim with `/DCTDecode`, and other images are decoded, EXIF
+//! auto-oriented (JPEG only), alpha-composited onto white, and compressed with
+//! `/FlateDecode`.
+
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
+use image::DynamicImage;
+use lopdf::{dictionary, Document, Object, Stream, StringFormat};
+use rayon::prelude::*;
+
+/// PDF default user-space unit: 72 points per inch (ISO 32000-1).
+pub const PDF_POINTS_PER_INCH: f64 = 72.0;
+
+/// Exact conversion factor from millimeters to PDF points (72 / 25.4).
+pub const MM_TO_PT: f64 = 72.0 / 25.4;
+
+/// Standard A4 page dimensions in PDF points (210 x 297 mm).
+pub const PAGE_SIZE_A4_PT: (f64, f64) = (595.28, 841.89);
+
+/// Standard US Letter page dimensions in PDF points (8.5 x 11 in).
+pub const PAGE_SIZE_LETTER_PT: (f64, f64) = (612.0, 792.0);
+
+/// Number of images decoded concurrently per rayon chunk to bound peak decoded
+/// RGB pixel buffer memory (note: `lopdf::Document` still retains compressed
+/// PDF streams in memory until `save()`).
+pub const RUST_CHUNK_SIZE: usize = 8;
+
+/// Supported page size modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageSize {
+    Fit,
+    A4,
+    Letter,
+}
+
+impl PageSize {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.to_ascii_lowercase().as_str() {
+            "fit" => Ok(Self::Fit),
+            "a4" => Ok(Self::A4),
+            "letter" => Ok(Self::Letter),
+            other => Err(format!(
+                "invalid page_size '{other}': expected 'fit', 'a4', or 'letter'"
+            )),
+        }
+    }
+
+    pub fn fixed_dimensions_pt(self) -> Option<(f64, f64)> {
+        match self {
+            Self::Fit => None,
+            Self::A4 => Some(PAGE_SIZE_A4_PT),
+            Self::Letter => Some(PAGE_SIZE_LETTER_PT),
+        }
+    }
+}
+
+/// Supported image placement modes for fixed page sizes (`a4`, `letter`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FitMode {
+    Contain,
+    Cover,
+    Stretch,
+}
+
+impl FitMode {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.to_ascii_lowercase().as_str() {
+            "contain" => Ok(Self::Contain),
+            "cover" => Ok(Self::Cover),
+            "stretch" => Ok(Self::Stretch),
+            other => Err(format!(
+                "invalid fit mode '{other}': expected 'contain', 'cover', or 'stretch'"
+            )),
+        }
+    }
+}
+
+/// Compute image placement `(x, y, w, h)` in PDF points (bottom-left origin)
+/// inside a page of size `page_pt` with uniform `margin_pt`.
+pub fn place(
+    img_px: (f64, f64),
+    page_pt: (f64, f64),
+    margin_pt: f64,
+    fit: FitMode,
+) -> (f64, f64, f64, f64) {
+    let (img_w, img_h) = img_px;
+    let (page_w, page_h) = page_pt;
+    let avail_w = page_w - 2.0 * margin_pt;
+    let avail_h = page_h - 2.0 * margin_pt;
+
+    match fit {
+        FitMode::Contain => {
+            let scale = (avail_w / img_w).min(avail_h / img_h);
+            let w = img_w * scale;
+            let h = img_h * scale;
+            let x = margin_pt + (avail_w - w) / 2.0;
+            let y = margin_pt + (avail_h - h) / 2.0;
+            (x, y, w, h)
+        }
+        FitMode::Cover => {
+            let scale = (avail_w / img_w).max(avail_h / img_h);
+            let w = img_w * scale;
+            let h = img_h * scale;
+            let x = margin_pt + (avail_w - w) / 2.0;
+            let y = margin_pt + (avail_h - h) / 2.0;
+            (x, y, w, h)
+        }
+        FitMode::Stretch => (margin_pt, margin_pt, avail_w, avail_h),
+    }
+}
+
+/// Convert pixel dimensions to PDF points at the given DPI.
+pub fn pixels_to_points(px: u32, dpi: u32) -> f64 {
+    (px as f64) * (PDF_POINTS_PER_INCH / (dpi as f64))
+}
+
+/// Metadata extracted from JPEG markers without decoding image pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JpegHeaderInfo {
+    pub width: u32,
+    pub height: u32,
+    pub precision: u8,
+    pub components: u8,
+    pub sof_marker: u8,
+    /// Normalized EXIF orientation in `1..=8` (missing, `0`, or `>8` -> `1`).
+    pub orientation: u16,
+    /// Present quantization table (`DQT`, `0xFFDB`).
+    pub has_dqt: bool,
+    /// Present Huffman table (`DHT`, `0xFFC4`).
+    pub has_dht: bool,
+    /// Present valid Start of Scan (`SOS`, `0xFFDA`) header.
+    pub has_sos: bool,
+    /// Non-empty scan data terminated by an End of Image (`EOI`, `0xFFD9`).
+    pub has_eoi: bool,
+    /// Non-empty scan data terminated by a trailing `EOI` at the end of the file.
+    pub has_trailing_eoi: bool,
+    /// Structural marker framing error detected while scanning the stream.
+    pub malformed: bool,
+}
+
+impl JpegHeaderInfo {
+    /// Returns true if the JPEG can be embedded verbatim as `/DCTDecode`.
+    ///
+    /// Requires an unrotated 8-bit grayscale/RGB baseline (`SOF0`) or
+    /// progressive (`SOF2`) JPEG that also contains quantization tables
+    /// (`DQT`), Huffman tables (`DHT`), a valid `SOS` scan, and a trailing
+    /// `EOI` marker. Any JPEG failing this check falls back to full decoding
+    /// (or rejects truncated/malformed streams) so corrupt JPEGs return an error.
+    pub fn is_passthrough_eligible(&self) -> bool {
+        let valid_sof = self.sof_marker == 0xC0 || self.sof_marker == 0xC2;
+        let valid_color = self.components == 1 || self.components == 3;
+        valid_sof
+            && self.precision == 8
+            && valid_color
+            && self.width > 0
+            && self.height > 0
+            && self.orientation == 1
+            && !self.malformed
+            && self.has_dqt
+            && self.has_dht
+            && self.has_sos
+            && self.has_trailing_eoi
+    }
+}
+
+fn is_jpeg_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg"))
+        .unwrap_or(false)
+}
+
+/// Parse an EXIF APP1 payload (starting after the 2-byte length field) and
+/// return the raw Orientation tag (`0x0112`) value if present.
+pub fn parse_exif_orientation_from_app1(payload: &[u8]) -> Option<u16> {
+    // Must start with "Exif\0\0" followed by an 8-byte TIFF header.
+    if payload.len() < 14 || &payload[0..6] != b"Exif\0\0" {
+        return None;
+    }
+    let tiff = &payload[6..];
+    let little_endian = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+
+    let read_u16 = |offset: usize| -> Option<u16> {
+        let bytes: [u8; 2] = tiff.get(offset..offset + 2)?.try_into().ok()?;
+        Some(if little_endian {
+            u16::from_le_bytes(bytes)
+        } else {
+            u16::from_be_bytes(bytes)
+        })
+    };
+
+    let read_u32 = |offset: usize| -> Option<u32> {
+        let bytes: [u8; 4] = tiff.get(offset..offset + 4)?.try_into().ok()?;
+        Some(if little_endian {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        })
+    };
+
+    if read_u16(2)? != 0x002A {
+        return None;
+    }
+
+    let ifd0_offset = read_u32(4)? as usize;
+    let entry_count = read_u16(ifd0_offset)? as usize;
+
+    for i in 0..entry_count {
+        let entry_offset = ifd0_offset.checked_add(2)?.checked_add(i.checked_mul(12)?)?;
+        if entry_offset + 12 > tiff.len() {
+            break;
+        }
+        let tag = read_u16(entry_offset)?;
+        if tag == 0x0112 {
+            let field_type = read_u16(entry_offset + 2)?;
+            // Type 3 = SHORT (u16), stored in the first 2 bytes of the value field.
+            if field_type == 3 {
+                return read_u16(entry_offset + 8);
+            }
+            // Type 4 = LONG (u32), tolerate gracefully if within u16 range.
+            if field_type == 4 {
+                let val = read_u32(entry_offset + 8)?;
+                return u16::try_from(val).ok();
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Normalize an EXIF orientation tag value: `1..=8` stays as-is, while `0` or
+/// `> 8` is treated as `1` (identity, no rotation).
+pub fn normalize_exif_orientation(raw: Option<u16>) -> u16 {
+    match raw {
+        Some(v) if (1..=8).contains(&v) => v,
+        _ => 1,
+    }
+}
+
+/// Inspect a JPEG byte stream for SOF dimensions/color info, EXIF orientation,
+/// and structural integrity markers (`DQT`, `DHT`, `SOS`, trailing `EOI`).
+/// Returns `None` if the bytes do not contain a parseable JPEG frame header.
+pub fn parse_jpeg_header(bytes: &[u8]) -> Option<JpegHeaderInfo> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+
+    let mut pos = 2usize;
+    let mut orientation_raw: Option<u16> = None;
+    let mut sof_info: Option<(u8, u8, u32, u32, u8)> = None;
+    let mut has_dqt = false;
+    let mut has_dht = false;
+    let mut has_sos = false;
+    let mut has_eoi = false;
+    let mut has_trailing_eoi = false;
+    let mut malformed = false;
+    let mut in_scan = false;
+    let mut scan_data_bytes = 0usize;
+
+    while pos < bytes.len() {
+        let marker = if in_scan {
+            if bytes[pos] != 0xFF {
+                scan_data_bytes += 1;
+                pos += 1;
+                continue;
+            }
+            if pos + 1 >= bytes.len() {
+                malformed = true;
+                break;
+            }
+            if bytes[pos + 1] == 0x00 {
+                // Byte-stuffed literal 0xFF inside entropy-coded scan data.
+                scan_data_bytes += 2;
+                pos += 2;
+                continue;
+            }
+            while pos < bytes.len() && bytes[pos] == 0xFF {
+                pos += 1;
+            }
+            if pos >= bytes.len() {
+                malformed = true;
+                break;
+            }
+            let m = bytes[pos];
+            pos += 1;
+            if m == 0x00 {
+                scan_data_bytes += 1;
+                continue;
+            }
+            if (0xD0..=0xD7).contains(&m) {
+                // Restart marker (RST0..RST7) stays within the scan.
+                continue;
+            }
+            in_scan = false;
+            m
+        } else {
+            if bytes[pos] != 0xFF {
+                malformed = true;
+                break;
+            }
+            while pos < bytes.len() && bytes[pos] == 0xFF {
+                pos += 1;
+            }
+            if pos >= bytes.len() {
+                malformed = true;
+                break;
+            }
+            let m = bytes[pos];
+            pos += 1;
+            m
+        };
+
+        // End of Image (EOI).
+        if marker == 0xD9 {
+            if has_sos && scan_data_bytes > 0 && !malformed {
+                has_eoi = true;
+                if pos == bytes.len() {
+                    has_trailing_eoi = true;
+                }
+            }
+            break;
+        }
+
+        // Unexpected nested SOI or stuffed 0x00 in marker stream.
+        if marker == 0x00 || marker == 0xD8 {
+            malformed = true;
+            break;
+        }
+
+        // Standalone markers without a length field (TEM, RST0..RST7).
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+
+        if pos + 2 > bytes.len() {
+            malformed = true;
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            malformed = true;
+            break;
+        }
+        let payload = &bytes[pos + 2..pos + seg_len];
+        pos += seg_len;
+
+        match marker {
+            // DQT: Quantization table (at least 1 header byte + 64 table entries).
+            0xDB => {
+                if payload.len() >= 65 {
+                    has_dqt = true;
+                } else {
+                    malformed = true;
+                    break;
+                }
+            }
+            // DHT: Huffman table (at least 1 header byte + 16 bit-length counts).
+            0xC4 => {
+                if payload.len() >= 17 {
+                    has_dht = true;
+                } else {
+                    malformed = true;
+                    break;
+                }
+            }
+            // APP1 (EXIF)
+            0xE1 => {
+                if orientation_raw.is_none() {
+                    if let Some(val) = parse_exif_orientation_from_app1(payload) {
+                        orientation_raw = Some(val);
+                    }
+                }
+            }
+            // SOS: Start of Scan (1 byte Ns + 2*Ns component selectors + 3 spectral/approx bytes).
+            0xDA => {
+                if !payload.is_empty() {
+                    let ns = payload[0] as usize;
+                    if ns >= 1 && payload.len() == 1 + 2 * ns + 3 {
+                        has_sos = true;
+                        in_scan = true;
+                    } else {
+                        malformed = true;
+                        break;
+                    }
+                } else {
+                    malformed = true;
+                    break;
+                }
+            }
+            // Start of Frame markers (exclude DHT=0xC4, JPG=0xC8, DAC=0xCC).
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
+                if payload.len() >= 6 && sof_info.is_none() {
+                    let precision = payload[0];
+                    let height = u16::from_be_bytes([payload[1], payload[2]]) as u32;
+                    let width = u16::from_be_bytes([payload[3], payload[4]]) as u32;
+                    let components = payload[5];
+                    if payload.len() == 6 + 3 * (components as usize) {
+                        sof_info = Some((marker, precision, width, height, components));
+                    } else {
+                        malformed = true;
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let (sof_marker, precision, width, height, components) = sof_info?;
+    Some(JpegHeaderInfo {
+        width,
+        height,
+        precision,
+        components,
+        sof_marker,
+        orientation: normalize_exif_orientation(orientation_raw),
+        has_dqt,
+        has_dht,
+        has_sos,
+        has_eoi,
+        has_trailing_eoi,
+        malformed,
+    })
+}
+
+/// Apply EXIF orientation (`1..=8`) to a decoded image.
+pub fn apply_exif_orientation(img: DynamicImage, orientation: u16) -> DynamicImage {
+    match orientation {
+        2 => img.fliph(),
+        3 => img.rotate180(),
+        4 => img.flipv(),
+        5 => img.rotate90().fliph(),
+        6 => img.rotate90(),
+        7 => img.rotate270().fliph(),
+        8 => img.rotate270(),
+        _ => img,
+    }
+}
+
+/// Composite an image's RGBA pixels onto an opaque white (`#FFFFFF`) matte and
+/// return packed RGB8 bytes.
+pub fn composite_onto_white_rgb8(img: &DynamicImage) -> (u32, u32, Vec<u8>) {
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    for pixel in rgba.pixels() {
+        let [r, g, b, a] = pixel.0;
+        if a == 255 {
+            rgb.push(r);
+            rgb.push(g);
+            rgb.push(b);
+        } else if a == 0 {
+            rgb.push(255);
+            rgb.push(255);
+            rgb.push(255);
+        } else {
+            let alpha = a as u32;
+            let inv = 255 - alpha;
+            rgb.push(((r as u32 * alpha + 255 * inv + 127) / 255) as u8);
+            rgb.push(((g as u32 * alpha + 255 * inv + 127) / 255) as u8);
+            rgb.push(((b as u32 * alpha + 255 * inv + 127) / 255) as u8);
+        }
+    }
+    (w, h, rgb)
+}
+
+/// Prepared PDF image XObject data ready to be added to a `lopdf::Document`.
+struct PreparedImage {
+    width: u32,
+    height: u32,
+    color_space: &'static str,
+    filter: &'static str,
+    stream_bytes: Vec<u8>,
+}
+
+fn prepare_image(path_str: &str) -> Result<PreparedImage, String> {
+    let path = Path::new(path_str);
+    let raw_bytes = fs::read(path)
+        .map_err(|err| format!("failed to read image '{path_str}': {err}"))?;
+
+    let is_jpeg = is_jpeg_extension(path);
+
+    // Inspect JPEG header for EXIF orientation and lossless /DCTDecode passthrough.
+    let jpeg_header = if is_jpeg {
+        parse_jpeg_header(&raw_bytes)
+    } else {
+        None
+    };
+
+    if let Some(info) = jpeg_header {
+        if info.is_passthrough_eligible() {
+            let color_space = if info.components == 1 {
+                "DeviceGray"
+            } else {
+                "DeviceRGB"
+            };
+            return Ok(PreparedImage {
+                width: info.width,
+                height: info.height,
+                color_space,
+                filter: "DCTDecode",
+                stream_bytes: raw_bytes,
+            });
+        }
+        // Reject truncated or structurally malformed JPEG streams explicitly
+        // because image/zune-jpeg decodes truncated scans leniently by default.
+        if info.malformed || !info.has_eoi {
+            return Err(format!(
+                "failed to decode image '{path_str}': truncated or malformed JPEG stream"
+            ));
+        }
+    }
+
+    // Fallback: decode image, apply JPEG-only EXIF orientation, matte alpha on
+    // white, and zlib-compress into /FlateDecode.
+    let decoded = image::load_from_memory(&raw_bytes)
+        .map_err(|err| format!("failed to decode image '{path_str}': {err}"))?;
+
+    let oriented = if let Some(info) = jpeg_header {
+        apply_exif_orientation(decoded, info.orientation)
+    } else {
+        decoded
+    };
+
+    let (width, height, rgb_bytes) = composite_onto_white_rgb8(&oriented);
+    drop(oriented);
+
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(&rgb_bytes)
+        .map_err(|err| format!("failed to compress image '{path_str}': {err}"))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|err| format!("failed to finalize compression for '{path_str}': {err}"))?;
+    // Uncompressed RGB8 buffer is dropped here before returning from the worker.
+    drop(rgb_bytes);
+
+    Ok(PreparedImage {
+        width,
+        height,
+        color_space: "DeviceRGB",
+        filter: "FlateDecode",
+        stream_bytes: compressed,
+    })
+}
+
+/// Encode a PDF text string: plain ASCII bytes when ASCII, or UTF-16BE with
+/// BOM (`0xFE 0xFF`) for arbitrary Unicode strings.
+fn pdf_text_string(value: &str) -> Object {
+    if value.is_ascii() {
+        Object::String(value.as_bytes().to_vec(), StringFormat::Literal)
+    } else {
+        let mut bytes = Vec::with_capacity(2 + value.len() * 2);
+        bytes.push(0xFE);
+        bytes.push(0xFF);
+        for unit in value.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_be_bytes());
+        }
+        Object::String(bytes, StringFormat::Literal)
+    }
+}
+
+/// Core pure-Rust implementation of `images_to_pdf`.
+#[allow(clippy::too_many_arguments)]
+pub fn images_to_pdf_impl(
+    paths: &[String],
+    output: &str,
+    dpi: u32,
+    page_size_str: &str,
+    margin_mm: f64,
+    fit_str: &str,
+    title: Option<&str>,
+    author: Option<&str>,
+    producer: &str,
+) -> Result<usize, String> {
+    if paths.is_empty() {
+        return Err("no input images provided".to_string());
+    }
+    if dpi == 0 {
+        return Err("dpi must be greater than 0".to_string());
+    }
+    if !margin_mm.is_finite() || margin_mm < 0.0 {
+        return Err(format!("margin_mm must be >= 0, got {margin_mm}"));
+    }
+
+    let page_size = PageSize::parse(page_size_str)?;
+    let fit_mode = FitMode::parse(fit_str)?;
+    let margin_pt = margin_mm * MM_TO_PT;
+
+    if let Some((pw, ph)) = page_size.fixed_dimensions_pt() {
+        if 2.0 * margin_pt >= pw.min(ph) {
+            return Err(format!(
+                "margin {margin_mm} mm is too large for page size '{page_size_str}'"
+            ));
+        }
+    }
+
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let mut page_ids: Vec<Object> = Vec::with_capacity(paths.len());
+
+    // Process images in bounded parallel chunks so decoded RGB buffers are
+    // dropped after each chunk.
+    for chunk in paths.chunks(RUST_CHUNK_SIZE) {
+        let prepared_chunk: Vec<PreparedImage> = chunk
+            .par_iter()
+            .map(|p| prepare_image(p))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        for prepared in prepared_chunk {
+            let xobj_dict = dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => prepared.width as i64,
+                "Height" => prepared.height as i64,
+                "ColorSpace" => prepared.color_space,
+                "BitsPerComponent" => 8,
+                "Filter" => prepared.filter,
+            };
+            let image_id = doc.add_object(Stream::new(xobj_dict, prepared.stream_bytes));
+
+            let resources_id = doc.add_object(dictionary! {
+                "XObject" => dictionary! {
+                    "Im0" => image_id,
+                },
+            });
+
+            let (page_w, page_h, content_str) = match page_size.fixed_dimensions_pt() {
+                None => {
+                    let img_w_pt = pixels_to_points(prepared.width, dpi);
+                    let img_h_pt = pixels_to_points(prepared.height, dpi);
+                    let pw = img_w_pt + 2.0 * margin_pt;
+                    let ph = img_h_pt + 2.0 * margin_pt;
+                    let content = format!(
+                        "q\n{img_w_pt:.4} 0 0 {img_h_pt:.4} {margin_pt:.4} {margin_pt:.4} cm\n/Im0 Do\nQ\n"
+                    );
+                    (pw, ph, content)
+                }
+                Some((pw, ph)) => {
+                    let (x, y, w, h) = place(
+                        (prepared.width as f64, prepared.height as f64),
+                        (pw, ph),
+                        margin_pt,
+                        fit_mode,
+                    );
+                    let avail_w = pw - 2.0 * margin_pt;
+                    let avail_h = ph - 2.0 * margin_pt;
+                    let content = format!(
+                        "q\n{margin_pt:.4} {margin_pt:.4} {avail_w:.4} {avail_h:.4} re W n\n{w:.4} 0 0 {h:.4} {x:.4} {y:.4} cm\n/Im0 Do\nQ\n"
+                    );
+                    (pw, ph, content)
+                }
+            };
+
+            let content_id = doc.add_object(Stream::new(dictionary! {}, content_str.into_bytes()));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![
+                    0.0_f32.into(),
+                    0.0_f32.into(),
+                    (page_w as f32).into(),
+                    (page_h as f32).into(),
+                ],
+                "Resources" => resources_id,
+                "Contents" => content_id,
+            });
+            page_ids.push(page_id.into());
+        }
+    }
+
+    let page_count = page_ids.len();
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => page_ids,
+            "Count" => page_count as i64,
+        }),
+    );
+
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+
+    // Populate PDF /Info metadata dictionary.
+    let mut info_dict = dictionary! {
+        "Producer" => pdf_text_string(producer),
+    };
+    if let Some(t) = title {
+        info_dict.set("Title", pdf_text_string(t));
+    }
+    if let Some(a) = author {
+        info_dict.set("Author", pdf_text_string(a));
+    }
+    let info_id = doc.add_object(info_dict);
+    doc.trailer.set("Info", info_id);
+
+    doc.save(output)
+        .map_err(|err| format!("failed to write output PDF '{output}': {err}"))?;
+
+    Ok(page_count)
+}
+
+// Keep PyO3 CPython symbols out of `cargo test` binaries so `cargo test` links
+// cleanly without needing `-lpython`.
+#[cfg(not(test))]
+mod py_bindings {
+    use pyo3::exceptions::PyRuntimeError;
+    use pyo3::prelude::*;
+
+    use crate::images_to_pdf_impl;
+
+    /// Convert a list of image paths into a single PDF file.
+    ///
+    /// Releases the GIL while decoding and building the PDF. Returns the number
+    /// of pages written.
+    #[pyfunction]
+    #[pyo3(signature = (
+        paths,
+        output,
+        dpi = 150,
+        page_size = "fit",
+        margin_mm = 0.0,
+        fit = "contain",
+        title = None,
+        author = None,
+        producer = "smartpdf 0.1.0"
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn images_to_pdf(
+        py: Python<'_>,
+        paths: Vec<String>,
+        output: String,
+        dpi: u32,
+        page_size: &str,
+        margin_mm: f64,
+        fit: &str,
+        title: Option<String>,
+        author: Option<String>,
+        producer: &str,
+    ) -> PyResult<usize> {
+        let page_size_owned = page_size.to_string();
+        let fit_owned = fit.to_string();
+        let producer_owned = producer.to_string();
+
+        py.allow_threads(move || {
+            images_to_pdf_impl(
+                &paths,
+                &output,
+                dpi,
+                &page_size_owned,
+                margin_mm,
+                &fit_owned,
+                title.as_deref(),
+                author.as_deref(),
+                &producer_owned,
+            )
+        })
+        .map_err(PyRuntimeError::new_err)
+    }
+
+    #[pymodule]
+    fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(images_to_pdf, m)?)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgba, RgbaImage};
+
+    #[test]
+    fn test_place_reference_a4_contain() {
+        let margin_pt = 10.0 * MM_TO_PT;
+        let (x, y, w, h) = place((200.0, 100.0), PAGE_SIZE_A4_PT, margin_pt, FitMode::Contain);
+        assert!((x - 28.35).abs() <= 0.02, "x={x}");
+        assert!((y - 286.30).abs() <= 0.02, "y={y}");
+        assert!((w - 538.58).abs() <= 0.02, "w={w}");
+        assert!((h - 269.29).abs() <= 0.02, "h={h}");
+    }
+
+    #[test]
+    fn test_place_cover_and_stretch() {
+        let margin_pt = 10.0 * MM_TO_PT;
+        let avail_w = PAGE_SIZE_A4_PT.0 - 2.0 * margin_pt;
+        let avail_h = PAGE_SIZE_A4_PT.1 - 2.0 * margin_pt;
+
+        let (cx, cy, cw, ch) = place((200.0, 100.0), PAGE_SIZE_A4_PT, margin_pt, FitMode::Cover);
+        assert!((ch - avail_h).abs() <= 0.01);
+        assert!((cw - avail_h * 2.0).abs() <= 0.01);
+        assert!((cy - margin_pt).abs() <= 0.01);
+        assert!(cx < margin_pt);
+
+        let (sx, sy, sw, sh) = place((200.0, 100.0), PAGE_SIZE_A4_PT, margin_pt, FitMode::Stretch);
+        assert!((sx - margin_pt).abs() <= 0.01);
+        assert!((sy - margin_pt).abs() <= 0.01);
+        assert!((sw - avail_w).abs() <= 0.01);
+        assert!((sh - avail_h).abs() <= 0.01);
+    }
+
+    #[test]
+    fn test_pixels_to_points_150_dpi() {
+        assert!((pixels_to_points(150, 150) - 72.0).abs() < 1e-9);
+        assert!((pixels_to_points(200, 150) - 96.0).abs() < 1e-9);
+        assert!((pixels_to_points(100, 150) - 48.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_alpha_composite_onto_white() {
+        let mut rgba = RgbaImage::new(2, 1);
+        // Fully transparent black -> white (255, 255, 255)
+        rgba.put_pixel(0, 0, Rgba([0, 0, 0, 0]));
+        // 50% red (255, 0, 0, 128) onto white -> ~(255, 127, 127)
+        rgba.put_pixel(1, 0, Rgba([255, 0, 0, 128]));
+        let (w, h, rgb) = composite_onto_white_rgb8(&DynamicImage::ImageRgba8(rgba));
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(&rgb[0..3], &[255, 255, 255]);
+        assert_eq!(rgb[3], 255);
+        assert!((rgb[4] as i32 - 127).abs() <= 1);
+        assert!((rgb[5] as i32 - 127).abs() <= 1);
+    }
+
+    /// Build a synthetic JPEG byte sequence with optional APP1 EXIF orientation,
+    /// SOF segment, and optional structural segments (`DQT`, `DHT`, `SOS`, `EOI`).
+    fn make_synthetic_jpeg(
+        orientation: Option<u16>,
+        sof: u8,
+        components: u8,
+        include_dqt: bool,
+        include_dht: bool,
+        include_sos: bool,
+        include_eoi: bool,
+    ) -> Vec<u8> {
+        let mut data = vec![0xFF, 0xD8]; // SOI
+        if let Some(orient) = orientation {
+            // APP1 EXIF with big-endian TIFF header + 1 IFD0 entry (tag 0x0112).
+            let mut app1 = Vec::new();
+            app1.extend_from_slice(b"Exif\0\0");
+            app1.extend_from_slice(b"MM"); // big-endian
+            app1.extend_from_slice(&0x002A_u16.to_be_bytes());
+            app1.extend_from_slice(&8_u32.to_be_bytes()); // IFD0 at offset 8
+            app1.extend_from_slice(&1_u16.to_be_bytes()); // 1 entry
+            app1.extend_from_slice(&0x0112_u16.to_be_bytes()); // Orientation tag
+            app1.extend_from_slice(&3_u16.to_be_bytes()); // SHORT
+            app1.extend_from_slice(&1_u32.to_be_bytes()); // count = 1
+            app1.extend_from_slice(&orient.to_be_bytes());
+            app1.extend_from_slice(&0_u16.to_be_bytes());
+            app1.extend_from_slice(&0_u32.to_be_bytes()); // next IFD = 0
+
+            data.push(0xFF);
+            data.push(0xE1);
+            let len = (app1.len() + 2) as u16;
+            data.extend_from_slice(&len.to_be_bytes());
+            data.extend_from_slice(&app1);
+        }
+        if include_dqt {
+            data.extend_from_slice(&[0xFF, 0xDB]);
+            let dqt_len: u16 = 2 + 1 + 64;
+            data.extend_from_slice(&dqt_len.to_be_bytes());
+            data.push(0); // 8-bit table 0
+            data.extend_from_slice(&[16u8; 64]);
+        }
+        // SOF segment: precision=8, height=100, width=200, components
+        data.push(0xFF);
+        data.push(sof);
+        let sof_len = (8 + components as usize * 3) as u16;
+        data.extend_from_slice(&sof_len.to_be_bytes());
+        data.push(8); // precision
+        data.extend_from_slice(&100_u16.to_be_bytes()); // height
+        data.extend_from_slice(&200_u16.to_be_bytes()); // width
+        data.push(components);
+        for c in 0..components {
+            data.push(c + 1);
+            data.push(0x11);
+            data.push(0);
+        }
+        if include_dht {
+            data.extend_from_slice(&[0xFF, 0xC4]);
+            let dht_len: u16 = 2 + 1 + 16 + 1;
+            data.extend_from_slice(&dht_len.to_be_bytes());
+            data.push(0); // DC table 0
+            let mut counts = [0u8; 16];
+            counts[0] = 1;
+            data.extend_from_slice(&counts);
+            data.push(0); // single symbol
+        }
+        if include_sos {
+            data.extend_from_slice(&[0xFF, 0xDA]);
+            let sos_len = (2 + 1 + 2 * components as usize + 3) as u16;
+            data.extend_from_slice(&sos_len.to_be_bytes());
+            data.push(components);
+            for c in 0..components {
+                data.push(c + 1);
+                data.push(0x00);
+            }
+            data.extend_from_slice(&[0x00, 0x3F, 0x00]); // Ss, Se, Ah/Al
+            // Non-empty entropy-coded scan bytes (including stuffed 0xFF 0x00).
+            data.extend_from_slice(&[0x12, 0x34, 0xFF, 0x00, 0x56]);
+        }
+        if include_eoi {
+            data.extend_from_slice(&[0xFF, 0xD9]); // EOI
+        }
+        data
+    }
+
+    #[test]
+    fn test_jpeg_exif_parser_and_passthrough_rules() {
+        let normal =
+            parse_jpeg_header(&make_synthetic_jpeg(None, 0xC0, 3, true, true, true, true)).unwrap();
+        assert_eq!(normal.width, 200);
+        assert_eq!(normal.height, 100);
+        assert_eq!(normal.orientation, 1);
+        assert!(normal.is_passthrough_eligible());
+
+        let rotated =
+            parse_jpeg_header(&make_synthetic_jpeg(Some(6), 0xC0, 3, true, true, true, true))
+                .unwrap();
+        assert_eq!(rotated.orientation, 6);
+        assert!(!rotated.is_passthrough_eligible());
+
+        // Invalid orientations 0 and 9 normalize to 1 (no rotation, passthrough ok).
+        let tag0 =
+            parse_jpeg_header(&make_synthetic_jpeg(Some(0), 0xC2, 1, true, true, true, true))
+                .unwrap();
+        assert_eq!(tag0.orientation, 1);
+        assert!(tag0.is_passthrough_eligible());
+
+        let tag9 =
+            parse_jpeg_header(&make_synthetic_jpeg(Some(9), 0xC0, 3, true, true, true, true))
+                .unwrap();
+        assert_eq!(tag9.orientation, 1);
+        assert!(tag9.is_passthrough_eligible());
+
+        // 4-component CMYK is not passthrough-eligible.
+        let cmyk =
+            parse_jpeg_header(&make_synthetic_jpeg(None, 0xC0, 4, true, true, true, true)).unwrap();
+        assert!(!cmyk.is_passthrough_eligible());
+
+        // Header-only (SOI+SOF+EOI, no DQT/DHT/SOS) must NOT be passthrough-eligible.
+        let header_only =
+            parse_jpeg_header(&make_synthetic_jpeg(None, 0xC0, 3, false, false, false, true))
+                .unwrap();
+        assert!(!header_only.is_passthrough_eligible());
+
+        // Missing DQT, missing DHT, missing SOS, or missing trailing EOI -> NOT eligible.
+        assert!(
+            !parse_jpeg_header(&make_synthetic_jpeg(None, 0xC0, 3, false, true, true, true))
+                .unwrap()
+                .is_passthrough_eligible()
+        );
+        assert!(
+            !parse_jpeg_header(&make_synthetic_jpeg(None, 0xC0, 3, true, false, true, true))
+                .unwrap()
+                .is_passthrough_eligible()
+        );
+        assert!(
+            !parse_jpeg_header(&make_synthetic_jpeg(None, 0xC0, 3, true, true, false, true))
+                .unwrap()
+                .is_passthrough_eligible()
+        );
+        assert!(
+            !parse_jpeg_header(&make_synthetic_jpeg(None, 0xC0, 3, true, true, true, false))
+                .unwrap()
+                .is_passthrough_eligible()
+        );
+    }
+
+    #[test]
+    fn test_truncated_and_header_only_jpeg_return_error_naming_file() {
+        use image::{ImageFormat, Rgb, RgbImage};
+        use std::io::Cursor;
+
+        // Encode a genuine JPEG in memory using the image crate.
+        let img = RgbImage::from_fn(64, 64, |x, y| {
+            Rgb([(x * 4) as u8, (y * 4) as u8, ((x + y) * 2) as u8])
+        });
+        let mut full_jpeg = Vec::new();
+        DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut full_jpeg), ImageFormat::Jpeg)
+            .expect("encode valid jpeg");
+
+        // Complete real JPEG must be passthrough-eligible.
+        let parsed_full = parse_jpeg_header(&full_jpeg).expect("valid jpeg header");
+        assert!(parsed_full.is_passthrough_eligible());
+
+        // Truncate midway through the scan data (header + partial scan, no trailing EOI).
+        let truncated_bytes = &full_jpeg[..full_jpeg.len().saturating_sub(20)];
+        let parsed_trunc = parse_jpeg_header(truncated_bytes).expect("truncated jpeg header");
+        assert!(!parsed_trunc.has_trailing_eoi);
+        assert!(!parsed_trunc.is_passthrough_eligible());
+
+        let tmp_dir = std::env::temp_dir();
+        let trunc_path = tmp_dir.join("smartpdf_unit_truncated.jpg");
+        let hdr_path = tmp_dir.join("smartpdf_unit_header_only.jpg");
+        let out_path = tmp_dir.join("smartpdf_unit_should_not_exist.pdf");
+        fs::write(&trunc_path, truncated_bytes).unwrap();
+        fs::write(
+            &hdr_path,
+            make_synthetic_jpeg(None, 0xC0, 3, false, false, false, true),
+        )
+        .unwrap();
+
+        let trunc_str = trunc_path.to_string_lossy().into_owned();
+        let err_trunc = images_to_pdf_impl(
+            &[trunc_str.clone()],
+            &out_path.to_string_lossy(),
+            150,
+            "fit",
+            0.0,
+            "contain",
+            None,
+            None,
+            "smartpdf 0.1.0",
+        )
+        .unwrap_err();
+        assert!(
+            err_trunc.contains("smartpdf_unit_truncated.jpg"),
+            "expected truncated JPEG error to name file, got: {err_trunc}"
+        );
+
+        let hdr_str = hdr_path.to_string_lossy().into_owned();
+        let err_hdr = images_to_pdf_impl(
+            &[hdr_str.clone()],
+            &out_path.to_string_lossy(),
+            150,
+            "fit",
+            0.0,
+            "contain",
+            None,
+            None,
+            "smartpdf 0.1.0",
+        )
+        .unwrap_err();
+        assert!(
+            err_hdr.contains("smartpdf_unit_header_only.jpg"),
+            "expected header-only JPEG error to name file, got: {err_hdr}"
+        );
+
+        let _ = fs::remove_file(&trunc_path);
+        let _ = fs::remove_file(&hdr_path);
+        let _ = fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn test_missing_file_error_names_file() {
+        let missing = "definitely_missing_smartpdf_image_12345.png".to_string();
+        let err = images_to_pdf_impl(
+            &[missing.clone()],
+            "should_not_be_created.pdf",
+            150,
+            "fit",
+            0.0,
+            "contain",
+            None,
+            None,
+            "smartpdf 0.1.0",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains(&missing),
+            "expected error to mention failing file '{missing}', got: {err}"
+        );
+    }
+}

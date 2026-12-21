@@ -1,0 +1,160 @@
+name: Build and Test smartpdf
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact_name: smartpdf-linux-x64
+            binary_name: smartpdf
+            venv_bin: .venv/bin
+          - os: macos-latest
+            artifact_name: smartpdf-macos
+            binary_name: smartpdf
+            venv_bin: .venv/bin
+          - os: windows-latest
+            artifact_name: smartpdf-windows-x64
+            binary_name: smartpdf.exe
+            venv_bin: .venv/Scripts
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install native WeasyPrint and Nuitka dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz0b libgdk-pixbuf2.0-0 libffi-dev patchelf
+
+      - name: Install native WeasyPrint dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install pango
+          echo "DYLD_FALLBACK_LIBRARY_PATH=$(brew --prefix)/lib" >> "$GITHUB_ENV"
+
+      - name: Install native WeasyPrint dependencies (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-pango
+
+      - name: Configure WeasyPrint DLL directory (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          echo "WEASYPRINT_DLL_DIRECTORIES=$(cygpath -w /mingw64/bin)" >> "$GITHUB_ENV"
+
+      - name: Create virtualenv and install Python dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv .venv
+          VENV_DIR="$(python -c "import pathlib, sys; sys.stdout.write(str(pathlib.Path('.venv').resolve()))" | tr -d '\r\n')"
+          VENV_BIN="$(python -c "import pathlib, sys; sys.stdout.write(str(pathlib.Path('${{ matrix.venv_bin }}').resolve()))" | tr -d '\r\n')"
+          echo "VIRTUAL_ENV=${VENV_DIR}" >> "$GITHUB_ENV"
+          echo "${VENV_BIN}" >> "$GITHUB_PATH"
+          ${{ matrix.venv_bin }}/python -m pip install --upgrade pip
+          ${{ matrix.venv_bin }}/python -m pip install Pillow markdown python-docx weasyprint pypdf pytest maturin nuitka
+
+      - name: Build Rust extension with maturin
+        shell: bash
+        run: |
+          set -euo pipefail
+          ${{ matrix.venv_bin }}/maturin develop --release
+
+      - name: Run Rust unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test
+
+      - name: Run Python test suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          ${{ matrix.venv_bin }}/python -m pytest
+
+      - name: Build standalone executable with Nuitka
+        shell: bash
+        run: |
+          set -euo pipefail
+          ${{ matrix.venv_bin }}/python -m nuitka --onefile \
+            --assume-yes-for-downloads \
+            --output-dir=artifacts-build \
+            --output-filename=${{ matrix.binary_name }} \
+            --include-package=smartpdf \
+            --include-package-data=weasyprint \
+            --include-package-data=tinycss2 \
+            --include-package-data=pydyf \
+            --include-package-data=pyphen \
+            --follow-imports \
+            smartpdf_launcher.py
+
+      - name: Smoke test standalone binary (20-image Rust engine job)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./artifacts-build/${{ matrix.binary_name }} --version
+          ${{ matrix.venv_bin }}/python - <<'PY'
+          from pathlib import Path
+          from PIL import Image
+          d = Path("smoke_imgs")
+          d.mkdir(exist_ok=True)
+          for i in range(20):
+              Image.new("RGB", (40, 40), (i * 10, 80, 160)).save(d / f"img_{i:02d}.jpg", format="JPEG")
+          PY
+          ./artifacts-build/${{ matrix.binary_name }} smoke_imgs --json -o smoke_rust.pdf > smoke_rust.json
+          cat smoke_rust.json
+          ${{ matrix.venv_bin }}/python - <<'PY'
+          import json
+          from pypdf import PdfReader
+          meta = json.loads(open("smoke_rust.json", encoding="utf-8").read().strip())
+          assert meta["engine"] == "rust", f"expected rust engine, got {meta}"
+          assert meta["pages"] == 20, f"expected 20 pages in json, got {meta}"
+          reader = PdfReader("smoke_rust.pdf")
+          assert len(reader.pages) == 20, f"expected 20 PDF pages, got {len(reader.pages)}"
+          PY
+          rm -rf smoke_imgs smoke_rust.pdf smoke_rust.json
+
+      - name: Smoke test standalone binary (.md document job on Ubuntu)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '# Smoke Test\n\nHello from **smartpdf** markdown smoke test.\n' > smoke_doc.md
+          ./artifacts-build/${{ matrix.binary_name }} smoke_doc.md -o smoke_doc.pdf
+          ${{ matrix.venv_bin }}/python - <<'PY'
+          from pypdf import PdfReader
+          reader = PdfReader("smoke_doc.pdf")
+          assert len(reader.pages) >= 1, "expected at least 1 page"
+          text = "\n".join(p.extract_text() or "" for p in reader.pages)
+          assert "Smoke Test" in text, f"expected 'Smoke Test' in PDF text: {text!r}"
+          PY
+          rm -f smoke_doc.md smoke_doc.pdf
+
+      - name: Upload standalone executable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: artifacts-build/${{ matrix.binary_name }}
