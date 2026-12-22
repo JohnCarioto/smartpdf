@@ -446,9 +446,14 @@ def test_markdown_and_html_utf8_bom_is_stripped(tmp_path: Path) -> None:
 
 
 def test_markdown_title_is_escaped(tmp_path: Path) -> None:
-    md = tmp_path / "a&b <x>.md"
+    md = tmp_path / "a&b 'x'.md"
     md.write_text("text", encoding="utf-8")
-    assert "<title>a&amp;b &lt;x&gt;</title>" in markdown_to_html(md)
+    assert "<title>a&amp;b &#x27;x&#x27;</title>" in markdown_to_html(md)
+
+    if os.name != "nt":
+        angle_md = tmp_path / "a&b <x>.md"
+        angle_md.write_text("text", encoding="utf-8")
+        assert "<title>a&amp;b &lt;x&gt;</title>" in markdown_to_html(angle_md)
 
 
 def test_non_utf8_markdown_reports_file_and_encoding(
