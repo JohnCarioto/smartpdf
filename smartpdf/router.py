@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import re
 from typing import Literal, Sequence
@@ -46,10 +47,13 @@ def natural_sort_key(text: str) -> tuple[tuple[tuple[int, int | str], ...], str]
     """Return a deterministic natural-sort key comparing numeric runs as integers."""
     parts = _NATURAL_SPLIT_RE.split(text)
     tokens: list[tuple[int, int | str]] = []
-    for part in parts:
+    # ``re.split`` with one capturing group puts the captured digit runs at odd
+    # indices. Use that instead of ``str.isdigit()``, which is also true for
+    # characters such as superscripts ('²') that ``int()`` rejects.
+    for index, part in enumerate(parts):
         if not part:
             continue
-        if part.isdigit():
+        if index % 2 == 1:
             tokens.append((0, int(part)))
         else:
             tokens.append((1, part.lower()))
@@ -64,6 +68,45 @@ def classify_extension(path: Path) -> FileKind:
     if ext in DOC_EXTENSIONS:
         return "doc"
     return "unsupported"
+
+
+def is_hidden_name(name: str) -> bool:
+    """Return True for dot-prefixed names (``.git``, ``.DS_Store``, ``._IMG.jpg``)."""
+    return name.startswith(".")
+
+
+def iter_directory_files(root: Path, recursive: bool) -> list[Path]:
+    """List regular files under ``root`` in deterministic natural order.
+
+    Hidden (dot-prefixed) files and directories are skipped, so macOS
+    AppleDouble files (``._IMG_0001.jpg``), ``.DS_Store`` and ``.git`` never end
+    up in a PDF. Symlinked directories are not descended into (which also
+    avoids symlink loops), giving the same result on every Python version.
+    Explicitly named files are not subject to this filtering.
+    Raises ``OSError`` if a directory cannot be listed.
+    """
+
+    def _raise(err: OSError) -> None:
+        raise err
+
+    found: list[Path] = []
+    if recursive:
+        for dirpath, dirnames, filenames in os.walk(root, onerror=_raise, followlinks=False):
+            dirnames[:] = [d for d in dirnames if not is_hidden_name(d)]
+            base = Path(dirpath)
+            for name in filenames:
+                if is_hidden_name(name):
+                    continue
+                candidate = base / name
+                if candidate.is_file():
+                    found.append(candidate)
+    else:
+        for entry in root.iterdir():
+            if not is_hidden_name(entry.name) and entry.is_file():
+                found.append(entry)
+
+    found.sort(key=lambda p: natural_sort_key(p.relative_to(root).as_posix()))
+    return found
 
 
 def get_file_size(path: Path) -> int:

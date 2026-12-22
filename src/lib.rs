@@ -192,8 +192,10 @@ pub fn parse_exif_orientation_from_app1(payload: &[u8]) -> Option<u16> {
         _ => return None,
     };
 
+    // All offsets come from untrusted file data: use checked arithmetic so a
+    // hostile IFD offset can never overflow (notably on 32-bit targets).
     let read_u16 = |offset: usize| -> Option<u16> {
-        let bytes: [u8; 2] = tiff.get(offset..offset + 2)?.try_into().ok()?;
+        let bytes: [u8; 2] = tiff.get(offset..offset.checked_add(2)?)?.try_into().ok()?;
         Some(if little_endian {
             u16::from_le_bytes(bytes)
         } else {
@@ -202,7 +204,7 @@ pub fn parse_exif_orientation_from_app1(payload: &[u8]) -> Option<u16> {
     };
 
     let read_u32 = |offset: usize| -> Option<u32> {
-        let bytes: [u8; 4] = tiff.get(offset..offset + 4)?.try_into().ok()?;
+        let bytes: [u8; 4] = tiff.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
         Some(if little_endian {
             u32::from_le_bytes(bytes)
         } else {
@@ -214,12 +216,12 @@ pub fn parse_exif_orientation_from_app1(payload: &[u8]) -> Option<u16> {
         return None;
     }
 
-    let ifd0_offset = read_u32(4)? as usize;
+    let ifd0_offset = usize::try_from(read_u32(4)?).ok()?;
     let entry_count = read_u16(ifd0_offset)? as usize;
 
     for i in 0..entry_count {
         let entry_offset = ifd0_offset.checked_add(2)?.checked_add(i.checked_mul(12)?)?;
-        if entry_offset + 12 > tiff.len() {
+        if entry_offset.checked_add(12)? > tiff.len() {
             break;
         }
         let tag = read_u16(entry_offset)?;
@@ -452,6 +454,12 @@ pub fn apply_exif_orientation(img: DynamicImage, orientation: u16) -> DynamicIma
 /// Composite an image's RGBA pixels onto an opaque white (`#FFFFFF`) matte and
 /// return packed RGB8 bytes.
 pub fn composite_onto_white_rgb8(img: &DynamicImage) -> (u32, u32, Vec<u8>) {
+    if !img.color().has_alpha() {
+        // Opaque images: convert directly and skip the RGBA intermediate buffer.
+        let rgb = img.to_rgb8();
+        let (w, h) = rgb.dimensions();
+        return (w, h, rgb.into_raw());
+    }
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
@@ -614,9 +622,13 @@ pub fn images_to_pdf_impl(
     // Process images in bounded parallel chunks so decoded RGB buffers are
     // dropped after each chunk.
     for chunk in paths.chunks(RUST_CHUNK_SIZE) {
+        // Collect every result, then surface the first failure in input order
+        // so the reported file is deterministic regardless of thread timing.
         let prepared_chunk: Vec<PreparedImage> = chunk
             .par_iter()
             .map(|p| prepare_image(p))
+            .collect::<Vec<Result<PreparedImage, String>>>()
+            .into_iter()
             .collect::<Result<Vec<_>, _>>()?;
 
         for prepared in prepared_chunk {
@@ -1056,6 +1068,358 @@ mod tests {
         let _ = fs::remove_file(&trunc_path);
         let _ = fs::remove_file(&hdr_path);
         let _ = fs::remove_file(&out_path);
+    }
+
+    /// Unique scratch directory per test (tests run in parallel threads).
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "smartpdf_rs_test_{}_{}",
+            std::process::id(),
+            name
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn run_impl(
+        paths: &[String],
+        output: &str,
+        page_size: &str,
+        margin_mm: f64,
+        fit: &str,
+    ) -> Result<usize, String> {
+        images_to_pdf_impl(
+            paths,
+            output,
+            150,
+            page_size,
+            margin_mm,
+            fit,
+            None,
+            None,
+            "smartpdf test",
+        )
+    }
+
+    /// Build an APP1 EXIF payload with a single IFD0 entry.
+    fn exif_payload(
+        little_endian: bool,
+        ifd0_offset: u32,
+        entry: Option<(u16, u16, u32)>,
+    ) -> Vec<u8> {
+        let u16b = |v: u16| if little_endian { v.to_le_bytes() } else { v.to_be_bytes() };
+        let u32b = |v: u32| if little_endian { v.to_le_bytes() } else { v.to_be_bytes() };
+        let mut p = Vec::new();
+        p.extend_from_slice(b"Exif\0\0");
+        p.extend_from_slice(if little_endian { b"II" } else { b"MM" });
+        p.extend_from_slice(&u16b(0x002A));
+        p.extend_from_slice(&u32b(ifd0_offset));
+        if let Some((tag, field_type, value)) = entry {
+            p.extend_from_slice(&u16b(1));
+            p.extend_from_slice(&u16b(tag));
+            p.extend_from_slice(&u16b(field_type));
+            p.extend_from_slice(&u32b(1));
+            if field_type == 3 {
+                p.extend_from_slice(&u16b(value as u16));
+                p.extend_from_slice(&[0, 0]);
+            } else {
+                p.extend_from_slice(&u32b(value));
+            }
+            p.extend_from_slice(&u32b(0));
+        }
+        p
+    }
+
+    #[test]
+    fn test_exif_parser_endianness_types_and_hostile_offsets() {
+        let parse = |le: bool, ifd0: u32, entry: Option<(u16, u16, u32)>| {
+            parse_exif_orientation_from_app1(&exif_payload(le, ifd0, entry))
+        };
+        // SHORT in both byte orders.
+        assert_eq!(parse(true, 8, Some((0x0112, 3, 6))), Some(6));
+        assert_eq!(parse(false, 8, Some((0x0112, 3, 8))), Some(8));
+        // LONG is tolerated when it fits in u16; out-of-range LONG is ignored.
+        assert_eq!(parse(true, 8, Some((0x0112, 4, 3))), Some(3));
+        assert_eq!(parse(true, 8, Some((0x0112, 4, 70_000))), None);
+        // Unexpected field type and unrelated tags yield None.
+        assert_eq!(parse(true, 8, Some((0x0112, 7, 6))), None);
+        assert_eq!(parse(true, 8, Some((0x010F, 3, 6))), None);
+        // Hostile IFD offsets must not panic or overflow.
+        assert_eq!(parse(true, u32::MAX, None), None);
+        assert_eq!(parse(false, u32::MAX - 1, None), None);
+        assert_eq!(parse(true, 1_000, None), None);
+        // Entry count claims many entries but the payload is truncated.
+        let mut truncated = exif_payload(true, 8, Some((0x010F, 3, 1)));
+        truncated[14] = 0xFF;
+        truncated[15] = 0xFF;
+        assert_eq!(parse_exif_orientation_from_app1(&truncated), None);
+        // Bad signature, bad byte order mark, bad TIFF magic, and short payloads.
+        assert_eq!(parse_exif_orientation_from_app1(b"Exif\0\0II"), None);
+        assert_eq!(parse_exif_orientation_from_app1(b"XMP\0\0\0II*\0\x08\0\0\0\0\0"), None);
+        assert_eq!(parse_exif_orientation_from_app1(b"Exif\0\0XX*\0\x08\0\0\0\0\0"), None);
+        assert_eq!(parse_exif_orientation_from_app1(b"Exif\0\0II+\0\x08\0\0\0\0\0"), None);
+        assert_eq!(parse_exif_orientation_from_app1(&[]), None);
+    }
+
+    #[test]
+    fn test_normalize_exif_orientation() {
+        assert_eq!(normalize_exif_orientation(None), 1);
+        assert_eq!(normalize_exif_orientation(Some(0)), 1);
+        assert_eq!(normalize_exif_orientation(Some(9)), 1);
+        assert_eq!(normalize_exif_orientation(Some(u16::MAX)), 1);
+        for v in 1..=8 {
+            assert_eq!(normalize_exif_orientation(Some(v)), v);
+        }
+    }
+
+    #[test]
+    fn test_apply_exif_orientation_dimensions_and_pixels() {
+        // 2x1 image: left pixel red, right pixel blue.
+        let mut base = image::RgbImage::new(2, 1);
+        base.put_pixel(0, 0, image::Rgb([255, 0, 0]));
+        base.put_pixel(1, 0, image::Rgb([0, 0, 255]));
+        let img = DynamicImage::ImageRgb8(base);
+        for orientation in 1..=8u16 {
+            let out = apply_exif_orientation(img.clone(), orientation);
+            let swapped = orientation >= 5;
+            let expected = if swapped { (1, 2) } else { (2, 1) };
+            assert_eq!((out.width(), out.height()), expected, "orientation {orientation}");
+        }
+        // Orientation 2 mirrors horizontally: blue moves to the left.
+        let mirrored = apply_exif_orientation(img.clone(), 2).to_rgb8();
+        assert_eq!(mirrored.get_pixel(0, 0).0, [0, 0, 255]);
+        // Orientation 6 rotates 90 degrees clockwise: red ends up on top.
+        let rotated = apply_exif_orientation(img, 6).to_rgb8();
+        assert_eq!(rotated.get_pixel(0, 0).0, [255, 0, 0]);
+        assert_eq!(rotated.get_pixel(0, 1).0, [0, 0, 255]);
+    }
+
+    #[test]
+    fn test_composite_fast_path_matches_rgba_path_for_opaque_images() {
+        let rgb = image::RgbImage::from_fn(5, 3, |x, y| {
+            image::Rgb([(x * 40) as u8, (y * 70) as u8, 9])
+        });
+        let (w, h, data) = composite_onto_white_rgb8(&DynamicImage::ImageRgb8(rgb.clone()));
+        assert_eq!((w, h), (5, 3));
+        assert_eq!(data, rgb.into_raw());
+
+        // 16-bit grayscale is scaled down to 8-bit, not clipped.
+        let gray16 = image::ImageBuffer::<image::Luma<u16>, Vec<u16>>::from_pixel(
+            2,
+            2,
+            image::Luma([32_896u16]),
+        );
+        let (_, _, gdata) = composite_onto_white_rgb8(&DynamicImage::ImageLuma16(gray16));
+        assert!(gdata.iter().all(|&v| v == 128), "got {gdata:?}");
+
+        // Fully opaque RGBA still goes through compositing and is unchanged.
+        let rgba = RgbaImage::from_pixel(1, 1, Rgba([10, 20, 30, 255]));
+        let (_, _, adata) = composite_onto_white_rgb8(&DynamicImage::ImageRgba8(rgba));
+        assert_eq!(adata, vec![10, 20, 30]);
+    }
+
+    #[test]
+    fn test_pdf_text_string_encoding() {
+        match pdf_text_string("Plain (title) \\ ok") {
+            Object::String(bytes, StringFormat::Literal) => {
+                assert_eq!(bytes, b"Plain (title) \\ ok")
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match pdf_text_string("Caf\u{e9} \u{1F600}") {
+            Object::String(bytes, _) => {
+                assert_eq!(&bytes[..2], &[0xFE, 0xFF]);
+                let units: Vec<u16> = bytes[2..]
+                    .chunks(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect();
+                assert_eq!(String::from_utf16(&units).unwrap(), "Caf\u{e9} \u{1F600}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_page_size_and_fit_mode_parsing() {
+        assert_eq!(PageSize::parse("A4"), Ok(PageSize::A4));
+        assert_eq!(PageSize::parse("Letter"), Ok(PageSize::Letter));
+        assert_eq!(PageSize::parse("fit"), Ok(PageSize::Fit));
+        assert!(PageSize::parse("legal").unwrap_err().contains("legal"));
+        assert_eq!(FitMode::parse("COVER"), Ok(FitMode::Cover));
+        assert!(FitMode::parse("fill").unwrap_err().contains("fill"));
+        assert_eq!(PageSize::Fit.fixed_dimensions_pt(), None);
+    }
+
+    #[test]
+    fn test_images_to_pdf_impl_argument_validation() {
+        let dir = scratch_dir("validation");
+        let out = dir.join("out.pdf").to_string_lossy().into_owned();
+        let img = dir.join("a.png");
+        image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3])).save(&img).unwrap();
+        let paths = vec![img.to_string_lossy().into_owned()];
+
+        assert!(run_impl(&[], &out, "fit", 0.0, "contain").unwrap_err().contains("no input"));
+        let dpi_err =
+            images_to_pdf_impl(&paths, &out, 0, "fit", 0.0, "contain", None, None, "p")
+                .unwrap_err();
+        assert!(dpi_err.contains("dpi"));
+        for bad in [f64::NAN, f64::INFINITY, -0.5] {
+            assert!(run_impl(&paths, &out, "fit", bad, "contain").unwrap_err().contains("margin"));
+        }
+        assert!(run_impl(&paths, &out, "a4", 200.0, "contain").unwrap_err().contains("too large"));
+        assert!(run_impl(&paths, &out, "legal", 0.0, "contain").is_err());
+        assert!(run_impl(&paths, &out, "a4", 0.0, "fill").is_err());
+        assert!(!Path::new(&out).exists(), "no output may be written on validation errors");
+        // Large margins are fine on --page-size fit.
+        assert_eq!(run_impl(&paths, &out, "fit", 200.0, "contain"), Ok(1));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_first_failing_file_in_input_order_is_reported() {
+        let dir = scratch_dir("order");
+        let good = dir.join("good.png");
+        image::RgbImage::from_pixel(2, 2, image::Rgb([0, 0, 0])).save(&good).unwrap();
+        let first_bad = dir.join("first_missing.png").to_string_lossy().into_owned();
+        let second_bad = dir.join("second_corrupt.png");
+        fs::write(&second_bad, b"not an image").unwrap();
+        let out = dir.join("out.pdf").to_string_lossy().into_owned();
+        for _ in 0..5 {
+            let err = run_impl(
+                &[
+                    good.to_string_lossy().into_owned(),
+                    first_bad.clone(),
+                    second_bad.to_string_lossy().into_owned(),
+                ],
+                &out,
+                "fit",
+                0.0,
+                "contain",
+            )
+            .unwrap_err();
+            assert!(err.contains("first_missing.png"), "got: {err}");
+        }
+        assert!(!Path::new(&out).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_end_to_end_passthrough_flate_and_geometry() {
+        use image::{ImageFormat, Rgb, RgbImage};
+        use std::io::Cursor;
+
+        let dir = scratch_dir("e2e");
+        // Real baseline JPEG -> /DCTDecode passthrough (bytes embedded verbatim).
+        let jpg = dir.join("photo.JPG");
+        let mut jpeg_bytes = Vec::new();
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(300, 150, Rgb([20, 90, 200])))
+            .write_to(&mut Cursor::new(&mut jpeg_bytes), ImageFormat::Jpeg)
+            .unwrap();
+        fs::write(&jpg, &jpeg_bytes).unwrap();
+        // RGBA PNG with transparency -> /FlateDecode composited on white.
+        let png = dir.join("alpha.png");
+        RgbaImage::from_pixel(150, 75, Rgba([0, 0, 0, 0])).save(&png).unwrap();
+        // Same JPEG bytes plus junk after EOI -> decoded fallback, not passthrough.
+        let padded = dir.join("padded.jpeg");
+        let mut padded_bytes = jpeg_bytes.clone();
+        padded_bytes.extend_from_slice(b"TRAILER");
+        fs::write(&padded, &padded_bytes).unwrap();
+
+        let out = dir.join("out.pdf");
+        let paths: Vec<String> = [&jpg, &png, &padded]
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let pages = images_to_pdf_impl(
+            &paths,
+            &out.to_string_lossy(),
+            150,
+            "fit",
+            0.0,
+            "contain",
+            Some("T (1)"),
+            Some("Ann\u{e9}"),
+            "smartpdf test",
+        )
+        .unwrap();
+        assert_eq!(pages, 3);
+
+        let doc = Document::load(&out).expect("output must be a parseable PDF");
+        let page_ids: Vec<_> = doc.get_pages().into_values().collect();
+        assert_eq!(page_ids.len(), 3);
+
+        let mut filters = Vec::new();
+        for page_id in &page_ids {
+            let page = doc.get_dictionary(*page_id).unwrap();
+            let media_box = page.get(b"MediaBox").unwrap().as_array().unwrap();
+            let w = media_box[2].as_float().unwrap();
+            assert!(w > 0.0);
+            let res_id = page.get(b"Resources").unwrap().as_reference().unwrap();
+            let res = doc.get_dictionary(res_id).unwrap();
+            let xobjects = res.get(b"XObject").unwrap().as_dict().unwrap();
+            let im_id = xobjects.get(b"Im0").unwrap().as_reference().unwrap();
+            let stream = doc.get_object(im_id).unwrap().as_stream().unwrap();
+            let filter = stream.dict.get(b"Filter").unwrap().as_name().unwrap().to_vec();
+            if filter == b"DCTDecode" {
+                assert_eq!(stream.content, jpeg_bytes, "passthrough must embed bytes verbatim");
+            }
+            filters.push(filter);
+        }
+        assert_eq!(filters[0], b"DCTDecode");
+        assert_eq!(filters[1], b"FlateDecode");
+        assert_eq!(filters[2], b"FlateDecode");
+
+        // 300 px at 150 DPI -> 144 pt wide page under --page-size fit.
+        let first = doc.get_dictionary(page_ids[0]).unwrap();
+        let mb = first.get(b"MediaBox").unwrap().as_array().unwrap();
+        assert!((mb[2].as_float().unwrap() - 144.0).abs() < 0.01);
+        assert!((mb[3].as_float().unwrap() - 72.0).abs() < 0.01);
+
+        let info_id = doc.trailer.get(b"Info").unwrap().as_reference().unwrap();
+        let info = doc.get_dictionary(info_id).unwrap();
+        assert_eq!(info.get(b"Title").unwrap().as_str().unwrap(), b"T (1)");
+        assert_eq!(&info.get(b"Author").unwrap().as_str().unwrap()[..2], &[0xFE, 0xFF]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_jpeg_header_structural_edge_cases() {
+        // Not a JPEG at all / too short.
+        assert!(parse_jpeg_header(b"\x89PNG\r\n\x1a\n").is_none());
+        assert!(parse_jpeg_header(&[0xFF, 0xD8]).is_none());
+
+        // Trailing bytes after EOI: still complete (has_eoi) but not passthrough.
+        let mut trailing = make_synthetic_jpeg(None, 0xC0, 3, true, true, true, true);
+        trailing.extend_from_slice(&[0x00, 0x00]);
+        let info = parse_jpeg_header(&trailing).unwrap();
+        assert!(info.has_eoi);
+        assert!(!info.has_trailing_eoi);
+        assert!(!info.is_passthrough_eligible());
+
+        // Restart markers inside the entropy-coded scan are allowed.
+        let mut with_rst = make_synthetic_jpeg(None, 0xC0, 3, true, true, true, false);
+        with_rst.extend_from_slice(&[0xFF, 0xD0, 0x11, 0xFF, 0xD9]);
+        assert!(parse_jpeg_header(&with_rst).unwrap().is_passthrough_eligible());
+
+        // A nested SOI in the marker stream is malformed.
+        let mut nested = vec![0xFF, 0xD8, 0xFF, 0xD8];
+        nested.extend_from_slice(&make_synthetic_jpeg(None, 0xC0, 3, true, true, true, true)[2..]);
+        assert!(parse_jpeg_header(&nested).is_none());
+
+        // 12-bit precision and lossless SOF3 are never passed through.
+        let mut twelve_bit = make_synthetic_jpeg(None, 0xC0, 3, true, true, true, true);
+        let sof_pos = twelve_bit.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+        twelve_bit[sof_pos + 4] = 12;
+        assert!(!parse_jpeg_header(&twelve_bit).unwrap().is_passthrough_eligible());
+        assert!(!parse_jpeg_header(&make_synthetic_jpeg(None, 0xC3, 3, true, true, true, true))
+            .unwrap()
+            .is_passthrough_eligible());
+
+        // SOF segment whose length disagrees with its component count is malformed.
+        let mut bad_sof = make_synthetic_jpeg(None, 0xC0, 3, true, true, true, true);
+        bad_sof[sof_pos + 9] = 4; // components byte claims 4 but only 3 are present
+        assert!(parse_jpeg_header(&bad_sof).is_none());
     }
 
     #[test]

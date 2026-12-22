@@ -25,4 +25,3 @@ __pycache__/
 .build*
 STATE.md
 STATUS.md
-.pytest-tmp/

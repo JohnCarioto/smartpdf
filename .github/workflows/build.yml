@@ -6,6 +6,15 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+# Supersede in-flight runs for the same PR/branch so stale runs do not hold
+# scarce (notably macOS) runners in the queue.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     strategy:
@@ -26,6 +35,9 @@ jobs:
             venv_bin: .venv/Scripts
 
     runs-on: ${{ matrix.os }}
+    # Bound runaway jobs (Nuitka --onefile builds are the slowest step, ~10-20 min).
+    # Note: this does not include time spent waiting in the runner queue.
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -39,17 +51,33 @@ jobs:
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      # Package names are valid on Ubuntu 22.04, 24.04 and 26.04. The legacy
+      # transitional name 'libgdk-pixbuf2.0-0' no longer exists on 26.04.
       - name: Install native WeasyPrint and Nuitka dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz0b libgdk-pixbuf2.0-0 libffi-dev patchelf
+          sudo apt-get install -y \
+            libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz0b libgdk-pixbuf-2.0-0 \
+            libffi-dev patchelf
 
       - name: Install native WeasyPrint dependencies (macOS)
         if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: |
+          set -euo pipefail
           brew install pango
-          echo "DYLD_FALLBACK_LIBRARY_PATH=$(brew --prefix)/lib" >> "$GITHUB_ENV"
+          BREW_LIB="$(brew --prefix)/lib"
+          echo "DYLD_FALLBACK_LIBRARY_PATH=${BREW_LIB}:/usr/local/lib:/usr/lib" >> "$GITHUB_ENV"
+          # SIP strips DYLD_* variables when a protected binary such as /bin/bash
+          # is exec'd, so also keep a plain copy that later steps re-export.
+          echo "SMARTPDF_DYLD_FALLBACK=${BREW_LIB}:/usr/local/lib:/usr/lib" >> "$GITHUB_ENV"
 
       - name: Install native WeasyPrint dependencies (Windows)
         if: runner.os == 'Windows'
@@ -87,13 +115,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test
+          cargo test --locked
 
       - name: Run Python test suite
         shell: bash
         run: |
           set -euo pipefail
-          ${{ matrix.venv_bin }}/python -m pytest
+          if [ -n "${SMARTPDF_DYLD_FALLBACK:-}" ]; then
+            export DYLD_FALLBACK_LIBRARY_PATH="${SMARTPDF_DYLD_FALLBACK}"
+          fi
+          ${{ matrix.venv_bin }}/python -m pytest -ra
 
       - name: Build standalone executable with Nuitka
         shell: bash
@@ -115,6 +146,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [ -n "${SMARTPDF_DYLD_FALLBACK:-}" ]; then
+            export DYLD_FALLBACK_LIBRARY_PATH="${SMARTPDF_DYLD_FALLBACK}"
+          fi
           ./artifacts-build/${{ matrix.binary_name }} --version
           ${{ matrix.venv_bin }}/python - <<'PY'
           from pathlib import Path
@@ -158,3 +192,4 @@ jobs:
         with:
           name: ${{ matrix.artifact_name }}
           path: artifacts-build/${{ matrix.binary_name }}
+          if-no-files-found: error

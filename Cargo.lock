@@ -657,6 +657,7 @@ dependencies = [
  "image",
  "lopdf",
  "pyo3",
+ "pyo3-build-config",
  "rayon",
 ]
 

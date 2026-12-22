@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 from pathlib import Path
+import sys
 from typing import Sequence
 
 from PIL import Image, ImageOps
 from pypdf import PdfReader, PdfWriter
 
 from smartpdf import DEFAULT_PRODUCER
-from smartpdf.docs import build_page_css, document_to_html
+from smartpdf.docs import build_page_css, load_document_source
 from smartpdf.router import classify_extension
 
 DEFAULT_DPI: int = 150
@@ -25,6 +27,14 @@ PAGE_CANVAS_A4_PX: tuple[int, int] = (1240, 1754)
 PAGE_CANVAS_LETTER_PX: tuple[int, int] = (1275, 1650)
 
 _EXIF_ORIENTATION_TAG = 0x0112
+
+# Pillow modes that carry an alpha channel (premultiplied variants included).
+_ALPHA_MODES: frozenset[str] = frozenset({"RGBA", "LA", "PA", "RGBa", "La"})
+
+# High bit-depth single-channel modes (e.g. 16-bit grayscale PNG). Pillow's
+# plain ``convert("RGB")`` clips these at 255 instead of scaling, which renders
+# almost every pixel white.
+_HIGH_BIT_GRAY_MODES: frozenset[str] = frozenset({"I", "I;16", "I;16L", "I;16B", "I;16N"})
 
 
 def place(
@@ -153,24 +163,37 @@ def _check_jpeg_stream_complete(data: bytes, path: Path) -> None:
     raise RuntimeError(f"failed to open image '{path}': truncated JPEG (missing EOI)")
 
 
+def _gray16_to_l(img: Image.Image) -> Image.Image:
+    """Scale a 16-bit (``I;16*``/``I``) grayscale image down to 8-bit ``L``.
+
+    Matches the Rust ``image`` crate, which maps 0..65535 onto 0..255.
+    """
+    as_int = img if img.mode == "I" else img.convert("I")
+    return as_int.point(lambda v: v * (1.0 / 257.0) + 0.5).convert("L")
+
+
 def _load_image_rgb(path: Path) -> Image.Image:
     """Open an image, apply JPEG-only EXIF orientation, and composite alpha on white."""
-    if path.suffix.lower() in {".jpg", ".jpeg"}:
+    is_jpeg = path.suffix.lower() in {".jpg", ".jpeg"}
+    source: Path | io.BytesIO = path
+    if is_jpeg:
         try:
             raw_bytes = path.read_bytes()
         except OSError as exc:
             raise RuntimeError(f"failed to read image '{path}': {exc}") from exc
         _check_jpeg_stream_complete(raw_bytes, path)
+        # Decode the exact bytes that were validated (single read, no TOCTOU).
+        source = io.BytesIO(raw_bytes)
 
     try:
-        with Image.open(path) as raw:
+        with Image.open(source) as raw:
             raw.load()
             img = raw.copy()
     except Exception as exc:
         raise RuntimeError(f"failed to open image '{path}': {exc}") from exc
 
     # Apply EXIF orientation for JPEG only (parity with Rust engine).
-    if path.suffix.lower() in {".jpg", ".jpeg"}:
+    if is_jpeg:
         orient = None
         try:
             exif = img.getexif()
@@ -182,9 +205,12 @@ def _load_image_rgb(path: Path) -> Image.Image:
         if isinstance(orient, int) and 2 <= orient <= 8:
             img = ImageOps.exif_transpose(img)
 
-    has_alpha = img.mode in ("RGBA", "LA") or (
-        img.mode == "P" and "transparency" in img.info
-    )
+    if img.mode in _HIGH_BIT_GRAY_MODES:
+        img = _gray16_to_l(img)
+
+    # Alpha channels and tRNS color keys (palette, grayscale, or RGB PNGs) are
+    # all matted onto white, matching the Rust engine.
+    has_alpha = img.mode in _ALPHA_MODES or "transparency" in img.info
     if has_alpha:
         rgba = img.convert("RGBA")
         white_bg = Image.new("RGB", rgba.size, (255, 255, 255))
@@ -294,15 +320,14 @@ def _render_doc_to_pdf_bytes(
     margin_mm: float | None,
 ) -> bytes:
     """Render a single rich document (.md/.html/.docx) to PDF bytes using lazy WeasyPrint."""
+    # Convert the document first so unreadable/corrupt inputs are reported with
+    # their file name even when WeasyPrint itself is unavailable.
     try:
-        import weasyprint
+        html_content = load_document_source(path)
     except Exception as exc:
-        raise RuntimeError(
-            f"WeasyPrint failed to load while rendering '{path}': {exc}. "
-            "Ensure native Pango/Cairo/GObject libraries are installed."
-        ) from exc
+        raise RuntimeError(f"failed to read document '{path}': {exc}") from exc
 
-    html_content = document_to_html(path)
+    weasyprint = _import_weasyprint(path)
     stylesheets = []
     page_css = build_page_css(page_size, margin_mm)
     if page_css is not None:
@@ -315,6 +340,22 @@ def _render_doc_to_pdf_bytes(
         ).write_pdf(stylesheets=stylesheets)
     except Exception as exc:
         raise RuntimeError(f"failed to render document '{path}': {exc}") from exc
+
+
+def _import_weasyprint(path: Path):
+    """Import WeasyPrint lazily with a friendly error if native libraries are missing."""
+    try:
+        # WeasyPrint prints a troubleshooting banner to stdout when its native
+        # libraries fail to load; keep stdout clean for --json consumers.
+        with contextlib.redirect_stdout(sys.stderr):
+            import weasyprint
+    except Exception as exc:
+        raise RuntimeError(
+            f"WeasyPrint failed to load while rendering '{path}': {exc}. "
+            "Ensure the native Pango/HarfBuzz/GObject libraries are installed "
+            "(see the README section 'Runtime Dependency Caveat')."
+        ) from exc
+    return weasyprint
 
 
 def _build_metadata(

@@ -16,7 +16,10 @@ It inspects inputs first and automatically selects the fastest engine for the jo
 - **Dry-run inspection (`--dry-run`)**: validates inputs, layout, and routing, prints the engine decision, naturally sorted input file list with byte sizes, and ignored unsupported files, and exits `0` without writing a PDF
 - **Machine-readable JSON (`--json`)**: emits a single-line JSON summary to stdout (`engine`, `reason`, `files`, `pages`, `time_ms`, `output`, `bytes`, plus ordered `inputs` and `ignored` under `--dry-run`); warnings stay on stderr so stdout remains valid JSON
 - **PDF metadata (`--title`, `--author`)**: sets `/Title` and `/Author` in both engines (leaving `/Author` unset by default) alongside default `/Producer` (`smartpdf 0.1.0`)
-- **Directory discovery**: deterministic natural sort of relative paths, optional `-r`/`--recursive` traversal, warning count on stderr for ignored unsupported files, `-q`/`--quiet` mode, `--verbose`, and `--version`
+- **Directory discovery**: deterministic natural sort of relative paths, optional `-r`/`--recursive` traversal, warning count on stderr for ignored unsupported files, `-q`/`--quiet` mode, `--verbose`, and `--version`. Directory scans skip hidden (dot-prefixed) files and folders such as `.git`, `.DS_Store`, and macOS `._*` AppleDouble files, and do not descend into symlinked directories (files named explicitly on the command line are always used)
+- **Safe output handling**: the PDF is written to a temporary sibling file and atomically renamed into place, so a failed or interrupted run never leaves a partial PDF or clobbers an existing one. `-o` must not be a directory, its parent directory must exist, and it must not point at one of the input files (all exit code `2`)
+- **Image modes**: alpha channels and PNG `tRNS` transparency (palette, grayscale, and RGB) are composited onto white, and 16-bit grayscale PNGs are scaled to 8-bit, identically in both engines
+- **Documents**: UTF-8 Markdown/HTML (with or without a BOM); `.html` files in legacy encodings are decoded via their `<meta charset>`; `.docx` hyperlinks, line breaks, underline/strikethrough, nested lists, and merged table cells (`colspan`/`rowspan`) are preserved
 
 ## Routing Table
 
@@ -31,7 +34,7 @@ It inspects inputs first and automatically selects the fastest engine for the jo
 | `rust` | Any doc / mixed | any | any | Error | Clear stderr error, exit code `2` (including with `--dry-run`) |
 | `python` | Any supported | any | any | `python` | `forced by --engine python` |
 
-Exit codes: `0` success, `2` usage/input/validation error, `1` runtime error (corrupt input, I/O failure, or missing `_native` extension when Rust is selected).
+Exit codes: `0` success, `2` usage/input/validation error, `1` runtime error (corrupt input, unreadable input directory, I/O failure, or missing `_native` extension when Rust is selected), `130` interrupted with Ctrl+C.
 
 ## CLI Usage Examples
 
@@ -104,7 +107,7 @@ cargo test
 pytest
 ```
 
-(`cargo test` builds and runs the pure-Rust unit tests without requiring `libpython`, because the PyO3 extension module bindings are gated behind `#[cfg(not(test))]`. Both bare `pytest` and `python -m pytest` work via `pythonpath = ["."]` in `pyproject.toml`.)
+(`cargo test` builds and runs the pure-Rust unit tests without requiring `libpython`, because the PyO3 extension module bindings are gated behind `#[cfg(not(test))]`; `build.rs` adds `-undefined dynamic_lookup` for the extension `cdylib` on macOS so plain `cargo build`/`cargo test` link there too. Both bare `pytest` and `python -m pytest` work via `pythonpath = ["."]` in `pyproject.toml`.)
 
 ### 4. Build a standalone single-file executable with Nuitka
 
@@ -170,8 +173,8 @@ WeasyPrint relies on native system libraries (**Pango**, **Cairo**, and **GObjec
 
 - **Image-only workflows** (both the Rust engine and the Python/Pillow image engine) have **no native Pango/Cairo/GObject dependency** and work out of the box with the standalone binary.
 - **Document workflows** (`.md`, `.html`, `.docx`, or mixed runs) require those system libraries on the target machine:
-  - **Debian / Ubuntu**: `sudo apt install libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz0b libgdk-pixbuf2.0-0`
-  - **macOS**: `brew install pango`
+  - **Debian / Ubuntu** (22.04, 24.04, 26.04): `sudo apt install libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz0b libgdk-pixbuf-2.0-0` (the older `libgdk-pixbuf2.0-0` name no longer exists on Ubuntu 26.04)
+  - **macOS**: `brew install pango`; on Apple Silicon, also `export DYLD_FALLBACK_LIBRARY_PATH="$(brew --prefix)/lib:/usr/local/lib:/usr/lib"` so WeasyPrint can find the Homebrew libraries
   - **Windows**: install the GTK3 / MSYS2 Pango runtime (`mingw-w64-x86_64-pango`) and set `WEASYPRINT_DLL_DIRECTORIES` to its `bin` directory.
 
 ## License
@@ -180,4 +183,4 @@ MIT License. See [LICENSE](LICENSE).
 
 ## CI workflow
 
-The cross-OS GitHub Actions workflow (Linux, Windows, macOS: build the Rust extension with maturin, run pytest, build the Nuitka one-file binary, and smoke-test it) lives at `.github/workflows/build.yml`.
+The cross-OS GitHub Actions workflow (Linux, Windows, macOS: build the Rust extension with maturin, run `cargo test` and pytest, build the Nuitka one-file binary, and smoke-test it) lives at `.github/workflows/build.yml`. Each job has a 45-minute timeout, and superseded pull-request runs are cancelled automatically.
